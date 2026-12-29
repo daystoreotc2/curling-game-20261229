@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hurry Hard! — Curling</title>
+<style>
+  body { margin:0; background:#0a1024; color:#eef3fb; font-family:Georgia,'Times New Roman',serif;
+         display:flex; flex-direction:column; align-items:center; gap:10px; padding:14px; }
+  h1 { margin:2px 0 0; font-size:26px; letter-spacing:2px; color:#ffe28a; }
+  p.sub { margin:0; color:#b9cbe6; font-size:14px; text-align:center; max-width:960px; }
+  canvas { width:min(960px,96vw); height:auto; border:3px solid #2c4a7c; border-radius:10px;
+           box-shadow:0 14px 44px rgba(0,0,0,.55); touch-action:none; background:#16224a; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; align-items:center; max-width:960px; }
+  button, select { font:600 14px Georgia,serif; padding:8px 14px; border-radius:8px; cursor:pointer;
+    border:1px solid #4a6ea8; background:#1b2c52; color:#eef3fb; }
+  button:hover, select:hover { background:#27406e; }
+  button.primary { background:#b42334; border-color:#e0556a; }
+  button.primary:hover { background:#cf3044; }
+  label { font-size:13px; color:#b9cbe6; }
+  input[type=range] { width:130px; accent-color:#f0b220; }
+  .keys { font-size:12.5px; color:#8fa8c8; text-align:center; }
+</style>
+</head>
+<body>
+<h1>HURRY HARD!</h1>
+<p class="sub">A full curling match: draw, guard, freeze and take out over 4 ends.
+Spin curls the stone late, sweeping carries it farther and straighter.</p>
+<canvas id="cv" width="960" height="640" aria-label="Curling sheet"></canvas>
+<div class="bar">
+  <button id="start" class="primary">Start match</button>
+  <label>Difficulty
+    <select id="diff">
+      <option value="rookie">Rookie</option>
+      <option value="club" selected>Club</option>
+      <option value="champion">Champion</option>
+    </select></label>
+  <label>Spin <input id="spin" type="range" min="-100" max="100" value="55"></label>
+  <label>Power <input id="power" type="range" min="5" max="100" value="62"></label>
+  <button id="throw">Throw (Space)</button>
+  <button id="sweep">Hold to sweep</button>
+  <button id="sound">Sound: on</button>
+  <button id="restart">Restart</button>
+</div>
+<div class="keys">Mouse aims &middot; Q/E spin &middot; hold Space to charge power, release to throw &middot;
+hold mouse or S while sliding to sweep &middot; Enter continues after an end</div>
+<script src="game.js"></script>
+<script>
+(function () {
+  var G = window.Curling;
+  var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  var s = G.createGame(20261229, 'club');
+  var input = { sweep: false };
+  var mouseDown = false, spaceDown = false;
+
+  // ---- procedural audio: stone rumble, granite clack, sweep swish,
+  // crowd swell. All synthesized; no audio files.
+  var AC = null, rumble = null;
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+    if (AC && AC.state === 'suspended') AC.resume();
+    return AC;
+  }
+  function noiseBuffer(ac) {
+    var b = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    var d = b.getChannelData(0), last = 0;
+    for (var i = 0; i < d.length; i++) { var w = Math.random() * 2 - 1; last = (last + 0.04 * w) / 1.04; d[i] = last * 3; }
+    return b;
+  }
+  function clack(v) {
+    var ac = audio(); if (!ac || s.muted) return;
+    var o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'triangle'; o.frequency.value = 1900 + Math.min(900, v * 4);
+    g.gain.setValueAtTime(Math.min(0.5, 0.12 + v / 300), ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.16);
+    o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.18);
+  }
+  function cheer(win) {
+    var ac = audio(); if (!ac || s.muted) return;
+    [523, 659, 784, win ? 1047 : 392].forEach(function (f, i) {
+      var o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + i * 0.13;
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.22, t + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+      o.connect(g).connect(ac.destination); o.start(t); o.stop(t + 0.6);
+    });
+  }
+  function setRumble(on, fast) {
+    var ac = audio(); if (!ac) return;
+    if (on && !rumble && !s.muted) {
+      var src = ac.createBufferSource(); src.buffer = noiseBuffer(ac); src.loop = true;
+      var f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = fast ? 700 : 380;
+      var g = ac.createGain(); g.gain.value = 0.05;
+      src.connect(f).connect(g).connect(ac.destination); src.start();
+      rumble = { src: src, g: g, f: f };
+    } else if (!on && rumble) {
+      try { rumble.src.stop(); } catch (e) {}
+      rumble = null;
+    } else if (rumble) rumble.f.frequency.value = fast ? 900 : 380;
+  }
+
+  function rgba(c) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + (c.length > 3 ? c[3] : 1) + ')'; }
+  function draw() {
+    var prims = G.buildScene(s);
+    for (var i = 0; i < prims.length; i++) {
+      var q = prims[i];
+      ctx.fillStyle = q.c ? rgba(q.c) : '#fff';
+      if (q.t === 'rect') ctx.fillRect(q.x, q.y, q.w, q.h);
+      else if (q.t === 'grad') {
+        var gr = ctx.createLinearGradient(0, q.y, 0, q.y + q.h);
+        gr.addColorStop(0, rgba(q.c1)); gr.addColorStop(1, rgba(q.c2));
+        ctx.fillStyle = gr; ctx.fillRect(q.x, q.y, q.w, q.h);
+      } else if (q.t === 'circle') {
+        ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(0, q.r), 0, 6.2832); ctx.fill();
+      } else if (q.t === 'ring') {
+        ctx.strokeStyle = rgba(q.c); ctx.lineWidth = q.w;
+        ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(0, q.r), 0, 6.2832); ctx.stroke();
+      } else if (q.t === 'line') {
+        ctx.strokeStyle = rgba(q.c); ctx.lineWidth = q.w; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(q.x1, q.y1); ctx.lineTo(q.x2, q.y2); ctx.stroke();
+      } else if (q.t === 'text') {
+        ctx.font = '700 ' + q.size + 'px Georgia, serif';
+        ctx.textAlign = q.align || 'center'; ctx.textBaseline = 'alphabetic';
+        ctx.fillText(q.s, q.x, q.y);
+      }
+    }
+  }
+  function syncControls() {
+    document.getElementById('spin').value = Math.round(s.spin * 100);
+    document.getElementById('power').value = Math.round(s.power);
+  }
+  function start() {
+    audio();
+    s.difficulty = document.getElementById('diff').value;
+    G.startMatch(s); syncControls();
+  }
+  document.getElementById('start').onclick = start;
+  document.getElementById('restart').onclick = start;
+  document.getElementById('diff').onchange = function (e) { s.difficulty = e.target.value; };
+  document.getElementById('spin').oninput = function (e) { s.spin = e.target.value / 100; };
+  document.getElementById('power').oninput = function (e) { s.power = +e.target.value; };
+  document.getElementById('throw').onclick = function () {
+    audio();
+    if (s.phase === 'menu' || s.phase === 'over') start();
+    else if (s.phase === 'endScore') G.nextAfterEnd(s);
+    else G.playerThrow(s);
+  };
+  var sweepBtn = document.getElementById('sweep');
+  sweepBtn.onpointerdown = function () { input.sweep = true; };
+  sweepBtn.onpointerup = sweepBtn.onpointerleave = function () { input.sweep = false; };
+  document.getElementById('sound').onclick = function (e) {
+    s.muted = !s.muted; e.target.textContent = 'Sound: ' + (s.muted ? 'off' : 'on');
+    if (s.muted) setRumble(false);
+  };
+  function canvasPos(e) {
+    var r = cv.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * 960 / r.width, y: (e.clientY - r.top) * 640 / r.height };
+  }
+  cv.addEventListener('pointermove', function (e) {
+    if (s.phase !== 'aim') return;
+    var m = canvasPos(e);
+    s.aim = Math.max(-0.22, Math.min(0.22, Math.atan2(m.y - 320, Math.max(60, m.x - 118))));
+  });
+  cv.addEventListener('pointerdown', function () {
+    audio(); mouseDown = true;
+    if (s.phase === 'menu') start();
+    else if (s.phase === 'endScore') G.nextAfterEnd(s);
+    else if (s.phase === 'over') start();
+  });
+  window.addEventListener('pointerup', function () { mouseDown = false; });
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space') {
+      e.preventDefault(); audio();
+      if (!spaceDown && s.phase === 'aim') { s.charging = true; s.power = 8; s.chargeDir = 1; }
+      spaceDown = true;
+    }
+    if (e.key === 'q' || e.key === 'Q') { s.spin = Math.max(-1, s.spin - 0.1); syncControls(); }
+    if (e.key === 'e' || e.key === 'E') { s.spin = Math.min(1, s.spin + 0.1); syncControls(); }
+    if (e.key === 's' || e.key === 'S') input.sweep = true;
+    if (e.key === '1') { s.difficulty = 'rookie'; document.getElementById('diff').value = 'rookie'; }
+    if (e.key === '2') { s.difficulty = 'club'; document.getElementById('diff').value = 'club'; }
+    if (e.key === '3') { s.difficulty = 'champion'; document.getElementById('diff').value = 'champion'; }
+    if (e.key === 'Enter') {
+      if (s.phase === 'menu' || s.phase === 'over') start();
+      else if (s.phase === 'endScore') G.nextAfterEnd(s);
+    }
+    if (e.key === 'm' || e.key === 'M') document.getElementById('sound').click();
+  });
+  window.addEventListener('keyup', function (e) {
+    if (e.code === 'Space') {
+      spaceDown = false;
+      if (s.charging && s.phase === 'aim') { s.charging = false; G.playerThrow(s); }
+      else if (s.phase === 'endScore') G.nextAfterEnd(s);
+    }
+    if (e.key === 's' || e.key === 'S') input.sweep = false;
+  });
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (s.charging && s.phase === 'aim') {
+      s.power += s.chargeDir * dt * 85;
+      if (s.power >= 100) { s.power = 100; s.chargeDir = -1; }
+      if (s.power <= 5) { s.power = 5; s.chargeDir = 1; }
+      syncControls();
+    }
+    input.sweep = input.sweep || mouseDown && s.phase === 'moving';
+    if (!mouseDown && !spaceDown) { /* sweep button / S key manage their own flag */ }
+    G.update(s, input, dt);
+    if (mouseDown && s.phase !== 'moving') input.sweep = false;
+    for (var i = 0; i < s.events.length; i++) {
+      var ev = s.events[i];
+      if (ev.type === 'clack') clack(ev.v);
+      if (ev.type === 'end') cheer(ev.team === 0);
+      if (ev.type === 'over') cheer(ev.winner === 0);
+    }
+    s.events = [];
+    setRumble(s.phase === 'moving', s.sweeping);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
